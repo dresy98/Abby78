@@ -1,0 +1,126 @@
+name: Launch EU Frankfurt Windows RDP (Secure)
+
+on:
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  INSTANCE_TYPE: ${{ secrets.INSTANCE_TYPE }}
+  KEY_PAIR_NAME: ${{ secrets.KEY_PAIR_NAME }}
+  AMI_ID_WINDOWS: ${{ secrets.AMI_ID_WINDOWS }}
+  YOUR_HOME_IP: ${{ secrets.YOUR_HOME_IP }}
+  SG_NAME: gh-actions-rdp-sg
+  SECRET_NAME: WINDOWS_ADMIN_PASSWORD
+
+jobs:
+  launch-ec2:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y jq openssl
+
+      # ---------------------------------------------------------
+      # SECURITY GROUP (RDP only allowed from your IP)
+      # ---------------------------------------------------------
+      - name: Create or get security group
+        id: sg
+        run: |
+          SG=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=${SG_NAME}" --query 'SecurityGroups[0].GroupId' --output text 2>/dev/null || echo none)
+          if [ "$SG" = "none" ]; then
+            SG_ID=$(aws ec2 create-security-group --group-name ${SG_NAME} --description "Secure RDP SG" --query 'GroupId' --output text)
+            aws ec2 authorize-security-group-ingress --group-id $SG_ID --protocol tcp --port 3389 --cidr ${YOUR_HOME_IP}
+            echo "Created SG: $SG_ID"
+            echo "::set-output name=sgid::$SG_ID"
+          else
+            echo "Using existing SG: $SG"
+            echo "::set-output name=sgid::$SG"
+          fi
+
+      # ---------------------------------------------------------
+      # KEY PAIR
+      # ---------------------------------------------------------
+      - name: Create key pair (if does not exist)
+        id: key
+        run: |
+          if aws ec2 describe-key-pairs --key-names "${KEY_PAIR_NAME}" >/dev/null 2>&1; then
+            echo "Key pair exists."
+          else
+            echo "Creating new key pair..."
+            aws ec2 create-key-pair --key-name "${KEY_PAIR_NAME}" \
+              --query 'KeyMaterial' --output text > private_key.pem
+            chmod 600 private_key.pem
+          fi
+
+      # ---------------------------------------------------------
+      # LAUNCH INSTANCE
+      # ---------------------------------------------------------
+      - name: Launch Windows EC2 instance
+        id: run_instance
+        run: |
+          SG_ID=${{ steps.sg.outputs.sgid }}
+          INSTANCE_ID=$(aws ec2 run-instances \
+            --image-id "${AMI_ID_WINDOWS}" \
+            --count 1 \
+            --instance-type "${INSTANCE_TYPE}" \
+            --key-name "${KEY_PAIR_NAME}" \
+            --security-group-ids "$SG_ID" \
+            --query 'Instances[0].InstanceId' --output text)
+
+          echo "Instance ID: $INSTANCE_ID"
+          echo "::set-output name=instance_id::$INSTANCE_ID"
+
+      - name: Wait for instance & get IP
+        id: get_ip
+        run: |
+          INSTANCE_ID=${{ steps.run_instance.outputs.instance_id }}
+          aws ec2 wait instance-running --instance-ids $INSTANCE_ID
+          IP=$(aws ec2 describe-instances --instance-ids $INSTANCE_ID \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+          echo "RDP Public IP: $IP"
+          echo "::set-output name=ip::$IP"
+
+      # ---------------------------------------------------------
+      # SECURE PASSWORD DECRYPTION (stored in GitHub Secret)
+      # ---------------------------------------------------------
+      - name: Get & decrypt Windows Administrator password
+        run: |
+          INSTANCE_ID=${{ steps.run_instance.outputs.instance_id }}
+
+          # Wait until AWS releases password data
+          echo "Waiting for Windows password to be ready..."
+          for i in {1..40}; do
+            DATA=$(aws ec2 get-password-data --instance-id $INSTANCE_ID --query PasswordData --output text)
+            if [ "$DATA" != "None" ]; then break; fi
+            sleep 15
+          done
+
+          echo "$DATA" | base64 --decode > /tmp/encrypted_pw.bin
+
+          # save private key from secret
+          echo "${{ secrets.SSH_PRIVATE_KEY_PEM }}" > /tmp/key.pem
+          chmod 600 /tmp/key.pem
+
+          # decrypt password
+          openssl rsautl -decrypt -inkey /tmp/key.pem -in /tmp/encrypted_pw.bin -out /tmp/windows_password.txt
+          PASS=$(cat /tmp/windows_password.txt)
+
+          echo "Storing password safely into GitHub Secret..."
+          gh secret set $SECRET_NAME -b"$PASS"
+
+      - name: Print final info
+        run: |
+          echo "---------------------------------------"
+          echo "WINDOWS RDP INSTANCE READY"
+          echo "IP: ${{ steps.get_ip.outputs.ip }}"
+          echo "Password saved in secret: WINDOWS_ADMIN_PASSWORD"
+          echo "---------------------------------------"
